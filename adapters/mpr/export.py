@@ -226,6 +226,12 @@ def export_hold(repo, marker, live, record_only=True):
         return None, "excluded-too-large"
     if notice.get("reason_code") in FYI_CODES:
         return None, "informational"
+    # An infra stop (gastownhall/gascity#8058 and #8573, 2026-11-29): MPR stamps the notice "audience": "mayor" when the
+    # hold is an infrastructure failure, not a verdict (hold-notice-lib.sh, mpr_hold_notice_audience_for). It asks the
+    # operator for nothing, so it is never a decision. An entry already exported for the same hold is resolved by the
+    # "cleared or superseded" pass in refresh(), like any other hold whose marker changed.
+    if notice.get("audience") == "mayor":
+        return None, "routed-to-mayor"
     head = notice.get("head_sha", "")
     if not re.fullmatch(r"[0-9a-f]{40,64}", head):
         raise ValueError(f"missing/invalid held head: {marker}")
