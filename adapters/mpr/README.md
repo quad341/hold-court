@@ -76,6 +76,7 @@ The exporter classifies MPR notices against current GitHub state. It excludes
 resolution, so these do not become liftable human holds. Previously exported
 oversized holds move into the sibling `excluded-too-large` directory; original
 MPR artifacts remain untouched. `status.json` reports counts and errors.
+A hold whose notice carries "audience": "mayor" (an infrastructure stop MPR routes to the mayor, not a decision) is skipped and counted as routed-to-mayor in status.json; an entry exported before the stamp is resolved as superseded.
 
 `make test-adapters` uses temporary fixtures and fake CLI responses. It checks
 filtering, duplicate saves, changed heads, superseded decisions, acknowledgements,

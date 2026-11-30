@@ -102,6 +102,46 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(result["counts"]["informational"], 1)
         self.assertEqual(self.docs(), [])
 
+    def stamp_infra_stop(self, audience="mayor"):
+        notice = json.loads(self.marker.read_text())
+        notice["reason"] = "infra-failure: fix-executor died at phase=build (oom), retried once, still model_failed"
+        notice["reason_code"] = ""
+        notice["signature"] = notice["reason"]
+        notice["audience"] = audience
+        self.put(self.marker, notice)
+
+    def test_infra_stop_for_the_mayor_is_not_a_decision(self):
+        self.stamp_infra_stop()
+        result = self.refresh()
+        self.assertEqual(result["counts"]["routed-to-mayor"], 1)
+        self.assertEqual(result["counts"].get("inbox", 0), 0)
+        self.assertEqual(self.docs(), [])
+
+    def test_only_the_mayor_audience_is_routed_away(self):
+        self.stamp_infra_stop(audience="operator")
+        result = self.refresh()
+        self.assertEqual(result["counts"].get("routed-to-mayor", 0), 0)
+        self.assertEqual(len(self.docs()), 1)
+
+    def test_an_unstamped_infra_reason_is_still_a_decision(self):
+        # Until MPR stamps it (an older notice, or a hold the stamp rules leave visible) the reason text alone decides nothing here.
+        self.stamp_infra_stop()
+        notice = json.loads(self.marker.read_text())
+        del notice["audience"]
+        self.put(self.marker, notice)
+        self.refresh()
+        self.assertEqual(len(self.docs()), 1)
+
+    def test_a_stamp_resolves_the_entry_exported_before_it(self):
+        self.refresh()
+        self.assertFalse(self.docs()[0]["resolved"])
+        notice = json.loads(self.marker.read_text())
+        notice["audience"] = "mayor"
+        self.put(self.marker, notice)
+        self.refresh()
+        self.assertTrue(self.docs()[0]["resolved"])
+        self.assertIn("cleared or superseded", self.docs()[0]["resolved_reason"])
+
     def test_published_outcome_and_removed_marker_resolve(self):
         self.refresh()
         self.put(self.run / "publish-result.json", {"status": "published"})
