@@ -236,6 +236,12 @@ class ConsumerTests(unittest.TestCase):
         self.assertNotIn('archived', consumer.read(self.path()))
         self.assertEqual(self.result()['status'], 'failed')
         self.assertNotEqual(bead_id, 'town-hc-' + 'f' * 24)
+        # the --json answer alone, for a show of another id, is not this bead missing either
+        self.deleted = self.not_found('town-hc-' + 'f' * 24)
+        self.deleted.stderr = ''
+        self.gone_worker()
+        self.assertNotIn('archived', consumer.read(self.path()))
+        self.assertEqual(self.result()['status'], 'failed')
 
     def test_deleted_bead_of_an_unrouted_job_is_created_as_before(self):
         consumer.enqueue(self.config, self.request)
