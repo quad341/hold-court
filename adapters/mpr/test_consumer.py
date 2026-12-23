@@ -297,6 +297,10 @@ class ConsumerTests(unittest.TestCase):
         self.assertIn('archived', consumer.read(self.path()))
         self.assertEqual(self.result()['status'], 'executed')
 
+    def test_the_archive_protocol_the_city_reads_is_declared(self):
+        # gc-management's hq-retention retires its Hold Court keep class only on ARCHIVE_PROTOCOL >= 2
+        self.assertGreaterEqual(consumer.ARCHIVE_PROTOCOL, 2)
+
     def test_command_never_hands_bd_a_store_selector_from_the_caller(self):
         selectors = {'BEADS_DIR': '/rig/.beads', 'BEADS_DB': '/rig/x.db', 'BD_DB': '/rig/y.db',
                      'BEADS_DOLT_SERVER_PORT': '3307', 'BEADS_DOLT_SERVER_DATABASE': 'rig'}

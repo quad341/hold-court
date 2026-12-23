@@ -152,6 +152,11 @@ Return your substantive reply/result in bead comments or notes. Do not send mail
 '''
 
 
+# Read by gc-management's packs/hq-retention (gm-19t2t): the city stops keeping old ruling beads for this worker
+# only when the installed consumer says ARCHIVE_PROTOCOL >= 2, that is, a job is archived on bd's stderr line
+# "Issue <id> not found" and on nothing else (hc-akyov). Raise it only for a change the city may rely on.
+ARCHIVE_PROTOCOL = 2
+
 TERMINAL_STATUSES = {'reply_ready', 'executed', 'needs_clarification', 'needs_decision', 'failed'}
 
 
