@@ -156,5 +156,93 @@ class ConsumerTests(unittest.TestCase):
         consumer.sync_job(self.config,self.path(),self.fake_run)
         self.assertEqual(self.result()['status'],'needs_decision')
 
+    # gm-19t2t: the city deletes closed beads older than 30 days. A ruling bead that is gone is archived
+    # and finished, never a failed handoff; anything else that stops `bd show` is still a failure.
+    def not_found(self, bead_id):
+        return subprocess.CalledProcessError(
+            1, ['bd', 'show', bead_id, '--json'],
+            output='{\n  "error": "no issues found matching the provided IDs",\n  "schema_version": 1\n}\n',
+            stderr=f"Issue {bead_id} not found\nHint: this ID may have never existed, or may reference a deleted/purged record\n")
+
+    def finish_then_delete(self, outcome='executed'):
+        consumer.enqueue(self.config, self.request)
+        consumer.sync_job(self.config, self.path(), self.fake_run)
+        self.comments = [{'id': 1, 'text': 'Done: merged', 'author': 'mayor', 'created_at': '2026-09-05T12:02:00Z'}]
+        self.bead.update(status='closed', close_reason='merged as asked', closed_at='2026-09-05T12:03:00Z',
+                         metadata={'holdcourt.outcome': outcome})
+        consumer.sync_job(self.config, self.path(), self.fake_run)
+        self.assertEqual(self.result()['status'], outcome)
+        bead_id = consumer.read(self.path())['bead_id']
+        self.deleted = self.not_found(bead_id)
+        return bead_id
+
+    def gone_worker(self):
+        original = consumer.sync_job
+        with patch.object(consumer, 'sync_job', lambda config, path: original(config, path, self.gone_run)), \
+                patch('sys.stderr'):
+            consumer.worker(self.config)
+
+    def gone_run(self, config, args, body=None):
+        if args[:2] in (['bd', 'show'], ['bd', 'comments']) and getattr(self, 'deleted', None) is not None:
+            self.calls.append((args, body))
+            raise self.deleted
+        return self.fake_run(config, args, body)
+
+    def test_deleted_finished_ruling_is_archived_and_keeps_its_result(self):
+        bead_id = self.finish_then_delete()
+        before = self.result()
+        self.gone_worker()
+        job = consumer.read(self.path())
+        self.assertIn('archived', job)
+        self.assertIn(bead_id, job['archived']['reason'])
+        self.assertNotIn('last_error', job)
+        self.assertEqual(self.result(), before)
+        self.assertEqual(self.result()['status'], 'executed')
+
+    def test_archived_job_is_not_polled_again(self):
+        self.finish_then_delete()
+        self.gone_worker()
+        polled = len(self.calls)
+        self.gone_worker()
+        self.gone_worker()
+        self.assertEqual(len(self.calls), polled)
+
+    def test_deleted_ruling_never_seen_finished_needs_a_decision(self):
+        consumer.enqueue(self.config, self.request)
+        consumer.sync_job(self.config, self.path(), self.fake_run)
+        self.assertEqual(self.result()['status'], 'queued')
+        bead_id = consumer.read(self.path())['bead_id']
+        self.deleted = self.not_found(bead_id)
+        self.gone_worker()
+        self.assertIn('archived', consumer.read(self.path()))
+        self.assertEqual(self.result()['status'], 'needs_decision')
+        self.assertIn(bead_id, self.result()['summary'])
+
+    def test_store_outage_is_still_a_failure_not_an_archive(self):
+        bead_id = self.finish_then_delete()
+        self.deleted = subprocess.CalledProcessError(1, ['bd', 'show', bead_id, '--json'], output='',
+                                                     stderr='Error: dolt server unreachable: connection refused')
+        self.gone_worker()
+        job = consumer.read(self.path())
+        self.assertNotIn('archived', job)
+        self.assertIn('connection refused', job['last_error'])
+        self.assertEqual(self.result()['status'], 'failed')
+
+    def test_not_found_for_another_id_is_not_this_ruling_missing(self):
+        bead_id = self.finish_then_delete()
+        self.deleted = self.not_found('town-hc-' + 'f' * 24)
+        self.deleted.output = ''
+        self.gone_worker()
+        self.assertNotIn('archived', consumer.read(self.path()))
+        self.assertEqual(self.result()['status'], 'failed')
+        self.assertNotEqual(bead_id, 'town-hc-' + 'f' * 24)
+
+    def test_deleted_bead_of_an_unrouted_job_is_created_as_before(self):
+        consumer.enqueue(self.config, self.request)
+        self.deleted = None
+        consumer.sync_job(self.config, self.path(), self.fake_run)
+        self.assertEqual(sum(args[:2] == ['bd', 'create'] for args, _ in self.calls), 1)
+        self.assertNotIn('archived', consumer.read(self.path()))
+
 
 if __name__ == '__main__': unittest.main()
