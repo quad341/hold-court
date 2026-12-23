@@ -3,6 +3,11 @@
 
 The hook only enqueues; the worker performs an idempotent bead/sling handoff.
 It never scans legacy ruling files for work and never executes GitHub mutations.
+
+A ruling bead the city store no longer has is ARCHIVED, not failed (gm-19t2t): the city deletes
+closed beads older than 30 days, so a finished ruling's bead goes away while its spool job stays.
+Only bd's own not-found answer for that exact id counts as gone; any other failure of `bd show`
+(an outage, a timeout) stays a failed handoff that the worker retries.
 """
 import argparse
 import hashlib
@@ -142,6 +147,45 @@ Return your substantive reply/result in bead comments or notes. Do not send mail
 '''
 
 
+TERMINAL_STATUSES = {'reply_ready', 'executed', 'needs_clarification', 'needs_decision', 'failed'}
+
+
+def bead_missing(error, bead_id):
+    """True only when bd answered that THIS bead does not exist: its stderr line `Issue <id> not found`,
+    or its --json error object. Anything else (no answer, another id, an outage) is not a missing bead."""
+    if not isinstance(error, subprocess.CalledProcessError):
+        return False
+    stderr = error.stderr or ''
+    if any(line.strip() == f"Issue {bead_id} not found" for line in stderr.splitlines()):
+        return True
+    try:
+        answer = json.loads(error.output or '')
+    except (TypeError, ValueError):
+        return False
+    return (isinstance(answer, dict) and answer.get('error') == 'no issues found matching the provided IDs'
+            and bead_id in ' '.join(error.cmd if isinstance(error.cmd, list) else [str(error.cmd)]))
+
+
+def archive_job(config, path, job, bead_id):
+    """The ruling's bead is gone from the city store. A job whose last sync recorded a finished result keeps that
+    result untouched; one that was never seen finished asks for a decision instead of claiming an outcome. Either
+    way the job is marked archived and the worker stops reading the bead."""
+    request = job['request']
+    last = job.get('last_status')
+    if last is None and any(m.get('id', '').startswith(bead_id + '-close-') for m in job.get('thread', [])):
+        last = 'closed'
+    finished = last in TERMINAL_STATUSES or last == 'closed'
+    job['archived'] = {'at': now(), 'last_status': last,
+                       'reason': f"ruling bead {bead_id} no longer exists in the city store (closed beads are deleted after 30 days); "
+                                 + ("its last synced result stands" if finished else "it was never seen finished")}
+    job.pop('last_error', None)
+    atomic(path, job)
+    if not finished:
+        publish(config, request, 'needs_decision',
+                f"Ruling bead {bead_id} is gone from the city store before Hold Court saw it finish; "
+                f"see `bd history {bead_id}`", job.get('thread', []))
+
+
 def sync_job(config, path, run=command):
     job = read(path)
     request = job['request']
@@ -176,7 +220,13 @@ def sync_job(config, path, run=command):
         job['routed'] = True
         job['bead_id'] = bead_id
         atomic(path, job)
-    bead = run(config, [bd, 'show', bead_id, '--json'])
+    try:
+        bead = run(config, [bd, 'show', bead_id, '--json'])
+    except subprocess.CalledProcessError as error:
+        if bead_missing(error, bead_id):
+            archive_job(config, path, job, bead_id)
+            return
+        raise
     if isinstance(bead, list):
         bead = bead[0]
     comments = run(config, [bd, 'comments', bead_id, '--json']) or []
@@ -208,6 +258,7 @@ def sync_job(config, path, run=command):
     job['thread'] = thread
     atomic(path, job)
     publish(config, request, status, summaries[status] + f" ({bead_id})", thread)
+    job['last_status'] = 'closed' if bead.get('status') == 'closed' and status not in TERMINAL_STATUSES else status
     job['last_synced'] = now()
     job.pop('last_error', None)
     atomic(path, job)
@@ -216,7 +267,7 @@ def sync_job(config, path, run=command):
 def worker(config):
     for path in sorted(Path(config['spool']).glob('*.json')):
         job = read(path)
-        if job.get('terminal_error'):
+        if job.get('terminal_error') or job.get('archived'):
             continue
         try:
             sync_job(config, path)
