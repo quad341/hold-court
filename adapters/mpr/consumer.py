@@ -108,7 +108,12 @@ def command(config, args, body=None):
     # absolute executable paths alone are insufficient for the handoff.
     tool_dirs = dict.fromkeys(str(Path(config[name]).parent) for name in ['bd', 'gc', 'gh']
                               if Path(config[name]).is_absolute())
-    environment = {**os.environ, 'GC_CITY_ROOT': config['city_root'],
+    # bd picks its store from cwd unless a BEADS_* variable (BEADS_DIR, BEADS_DB, BEADS_DOLT_SERVER_*, ...) or
+    # BD_DB says otherwise. A worker run from a rig's shell would then read the rig's store and take every city
+    # ruling for deleted (hc-akyov finding 4), so none of them is passed on: the store is city_root's, always.
+    # The systemd user unit has none of them, so this changes nothing for the service.
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith('BEADS_') and k != 'BD_DB'}
+    environment = {**inherited, 'GC_CITY_ROOT': config['city_root'],
                    'PATH': os.pathsep.join([*tool_dirs, os.environ.get('PATH', os.defpath)])}
     result = subprocess.run(args, cwd=config['city_root'], input=body, capture_output=True,
                             text=True, timeout=90, check=True,
@@ -150,20 +155,22 @@ Return your substantive reply/result in bead comments or notes. Do not send mail
 TERMINAL_STATUSES = {'reply_ready', 'executed', 'needs_clarification', 'needs_decision', 'failed'}
 
 
+SUMMARIES = {'queued': 'Waiting for agent acknowledgement', 'in_progress': 'Agent acknowledged and is working',
+             'reply_ready': 'Agent reply is ready', 'executed': 'Agent reports the requested action completed',
+             'needs_clarification': 'Agent needs clarification; answer in History & discussion',
+             'needs_decision': 'Agent needs your decision; inspect the conversation', 'failed': 'Agent reported a failure'}
+
+
 def bead_missing(error, bead_id):
-    """True only when bd answered that THIS bead does not exist: its stderr line `Issue <id> not found`,
-    or its --json error object. Anything else (no answer, another id, an outage) is not a missing bead."""
+    """True only when bd answered that THIS bead does not exist: its stderr line `Issue <id> not found`.
+    Nothing else counts. bd 1.4.0 prints the same --json error object ("no issues found matching the provided
+    IDs") for a lookup that FAILED (stderr `Error fetching <id>: ...`) as for a miss, so the JSON proves nothing
+    (hc-akyov finding 1: a failed lookup archived an open ruling for good). Every not-found path of bd 1.4.0's
+    show prints the stderr line (show.go:144,155, show_proxied_server.go:214)."""
     if not isinstance(error, subprocess.CalledProcessError):
         return False
     stderr = error.stderr or ''
-    if any(line.strip() == f"Issue {bead_id} not found" for line in stderr.splitlines()):
-        return True
-    try:
-        answer = json.loads(error.output or '')
-    except (TypeError, ValueError):
-        return False
-    return (isinstance(answer, dict) and answer.get('error') == 'no issues found matching the provided IDs'
-            and bead_id in ' '.join(error.cmd if isinstance(error.cmd, list) else [str(error.cmd)]))
+    return any(line.strip() == f"Issue {bead_id} not found" for line in stderr.splitlines())
 
 
 def archive_job(config, path, job, bead_id):
@@ -171,19 +178,31 @@ def archive_job(config, path, job, bead_id):
     result untouched; one that was never seen finished asks for a decision instead of claiming an outcome. Either
     way the job is marked archived and the worker stops reading the bead."""
     request = job['request']
+    thread = job.get('thread', [])
     last = job.get('last_status')
-    if last is None and any(m.get('id', '').startswith(bead_id + '-close-') for m in job.get('thread', [])):
-        last = 'closed'
-    finished = last in TERMINAL_STATUSES or last == 'closed'
-    job['archived'] = {'at': now(), 'last_status': last,
+    legacy_closed = last is None and any(m.get('id', '').startswith(bead_id + '-close-') for m in thread)
+    finished = last in TERMINAL_STATUSES or legacy_closed
+    # Publish FIRST, archive after: a publish that raises leaves the job as it was, so the worker's retry
+    # still happens (hc-akyov finding 2).
+    if not finished:
+        publish(config, request, 'needs_decision',
+                f"Ruling bead {bead_id} is gone from the city store before Hold Court saw it finish; "
+                f"see `bd history {bead_id}`", thread)
+    elif job.get('last_error'):
+        # The pass before this one failed and published 'failed' over the finished result (hc-akyov finding 3):
+        # put the recorded result back. A job from before last_status was recorded has no outcome to restore.
+        if last in TERMINAL_STATUSES:
+            publish(config, request, last, SUMMARIES[last] + f" ({bead_id})", thread)
+        else:
+            publish(config, request, 'needs_decision',
+                    f"Ruling bead {bead_id} is gone from the city store and its last recorded result was lost to a "
+                    f"failed pass; see `bd history {bead_id}`", thread)
+    job['archived'] = {'at': now(), 'last_status': last or ('closed' if legacy_closed else None),
                        'reason': f"ruling bead {bead_id} no longer exists in the city store (closed beads are deleted after 30 days); "
                                  + ("its last synced result stands" if finished else "it was never seen finished")}
     job.pop('last_error', None)
     atomic(path, job)
-    if not finished:
-        publish(config, request, 'needs_decision',
-                f"Ruling bead {bead_id} is gone from the city store before Hold Court saw it finish; "
-                f"see `bd history {bead_id}`", job.get('thread', []))
+    print(f"{path.name}: archived: {job['archived']['reason']}", file=sys.stderr)
 
 
 def sync_job(config, path, run=command):
@@ -239,7 +258,7 @@ def sync_job(config, path, run=command):
         thread.append({'id': bead_id + '-notes-' + hashlib.sha256(notes.encode()).hexdigest()[:12],
                        'author': bead.get('assignee') or config['target'], 'body': notes, 'at': bead['updated_at']})
     outcome = (bead.get('metadata') or {}).get('holdcourt.outcome')
-    if outcome in {'reply_ready', 'executed', 'needs_clarification', 'needs_decision', 'failed'}:
+    if outcome in TERMINAL_STATUSES:
         status = outcome
     elif bead.get('status') == 'closed':
         status = 'needs_decision'
@@ -247,10 +266,7 @@ def sync_job(config, path, run=command):
         status = 'in_progress'
     else:
         status = 'queued'
-    summaries = {'queued': 'Waiting for agent acknowledgement', 'in_progress': 'Agent acknowledged and is working',
-                 'reply_ready': 'Agent reply is ready', 'executed': 'Agent reports the requested action completed',
-                 'needs_clarification': 'Agent needs clarification; answer in History & discussion',
-                 'needs_decision': 'Agent needs your decision; inspect the conversation', 'failed': 'Agent reported a failure'}
+    summaries = SUMMARIES
     if bead.get('close_reason'):
         reason = bead['close_reason']
         thread.append({'id': bead_id + '-close-' + hashlib.sha256(reason.encode()).hexdigest()[:12],
@@ -258,7 +274,7 @@ def sync_job(config, path, run=command):
     job['thread'] = thread
     atomic(path, job)
     publish(config, request, status, summaries[status] + f" ({bead_id})", thread)
-    job['last_status'] = 'closed' if bead.get('status') == 'closed' and status not in TERMINAL_STATUSES else status
+    job['last_status'] = status
     job['last_synced'] = now()
     job.pop('last_error', None)
     atomic(path, job)
