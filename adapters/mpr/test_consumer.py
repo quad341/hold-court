@@ -243,6 +243,70 @@ class ConsumerTests(unittest.TestCase):
         self.assertNotIn('archived', consumer.read(self.path()))
         self.assertEqual(self.result()['status'], 'failed')
 
+    # hc-akyov review round 1. bd 1.4.0 prints the same --json error object for a lookup that FAILS
+    # as for a bead that does not exist; only the stderr line tells them apart (reproduced with the real
+    # bd on a throwaway store: labels table renamed away, an open ruling was archived for good).
+    def failed_lookup(self, bead_id):
+        error = self.not_found(bead_id)
+        error.stderr = f"Error fetching {bead_id}: get issue labels: get labels: Error 1146: table not found: labels\n"
+        return error
+
+    def test_failed_lookup_is_not_a_missing_bead(self):
+        bead_id = self.finish_then_delete()
+        self.deleted = self.failed_lookup(bead_id)
+        self.gone_worker()
+        self.assertNotIn('archived', consumer.read(self.path()))
+        self.assertEqual(self.result()['status'], 'failed')
+
+    def test_failed_lookup_of_a_live_ruling_recovers_on_the_next_pass(self):
+        consumer.enqueue(self.config, self.request)
+        consumer.sync_job(self.config, self.path(), self.fake_run)
+        self.deleted = self.failed_lookup(consumer.read(self.path())['bead_id'])
+        self.gone_worker()
+        self.assertEqual(self.result()['status'], 'failed')
+        self.deleted = None
+        self.bead.update(status='in_progress', assignee='mayor')
+        self.gone_worker()
+        self.assertNotIn('archived', consumer.read(self.path()))
+        self.assertEqual(self.result()['status'], 'in_progress')
+
+    def test_a_publish_that_fails_leaves_the_job_unarchived_to_retry(self):
+        consumer.enqueue(self.config, self.request)
+        consumer.sync_job(self.config, self.path(), self.fake_run)
+        self.deleted = self.not_found(consumer.read(self.path())['bead_id'])
+        original = consumer.publish
+        def failing(config, request, status, summary, thread=None):
+            if status == 'needs_decision':
+                raise OSError('disk full')
+            return original(config, request, status, summary, thread)
+        with patch.object(consumer, 'publish', failing):
+            self.gone_worker()
+        self.assertNotIn('archived', consumer.read(self.path()))
+        self.gone_worker()
+        self.assertIn('archived', consumer.read(self.path()))
+        self.assertEqual(self.result()['status'], 'needs_decision')
+
+    def test_a_finished_ruling_whose_last_pass_failed_gets_its_result_back(self):
+        bead_id = self.finish_then_delete()
+        self.deleted = subprocess.CalledProcessError(1, ['bd', 'show', bead_id, '--json'], output='',
+                                                     stderr='Error: dolt server unreachable: connection refused')
+        self.gone_worker()
+        self.assertEqual(self.result()['status'], 'failed')
+        self.deleted = self.not_found(bead_id)
+        self.gone_worker()
+        self.assertIn('archived', consumer.read(self.path()))
+        self.assertEqual(self.result()['status'], 'executed')
+
+    def test_command_never_hands_bd_a_store_selector_from_the_caller(self):
+        selectors = {'BEADS_DIR': '/rig/.beads', 'BEADS_DB': '/rig/x.db', 'BD_DB': '/rig/y.db',
+                     'BEADS_DOLT_SERVER_PORT': '3307', 'BEADS_DOLT_SERVER_DATABASE': 'rig'}
+        with patch.dict(os.environ, dict(selectors, PATH='/usr/bin:/bin')), patch('subprocess.run') as run:
+            run.return_value.stdout = '{}'
+            consumer.command(self.config, ['bd', 'show', 'town-hc-x', '--json'])
+        environment = run.call_args.kwargs['env']
+        self.assertEqual(sorted(k for k in environment if k in selectors), [])
+        self.assertEqual(environment['GC_CITY_ROOT'], self.config['city_root'])
+
     def test_deleted_bead_of_an_unrouted_job_is_created_as_before(self):
         consumer.enqueue(self.config, self.request)
         self.deleted = None
