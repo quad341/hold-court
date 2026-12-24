@@ -451,5 +451,24 @@ class ConsumerTests(unittest.TestCase):
                 self.assertIn(f'answered with another bead: {other}', job['last_error'])
                 self.assertEqual(self.result()['status'], 'failed')
 
+    def test_a_create_that_landed_without_an_answer_is_slung_and_not_repeated(self):
+        # command() gives bd 90 s, so a create can time out after the bead exists, and bd refuses a second
+        # create under the same id: the retry must see the ruling under its own id and only sling it.
+        consumer.enqueue(self.config, self.request)
+
+        def lose_the_create_answer(config, args, body=None):
+            answer = self.fake_run(config, args, body)
+            if args[:2] == ['bd', 'create']:
+                raise subprocess.TimeoutExpired(args, 90)
+            return answer
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            consumer.sync_job(self.config, self.path(), lose_the_create_answer)
+        consumer.sync_job(self.config, self.path(), self.fake_run)
+        self.assertEqual(sum(args[:2] == ['bd', 'create'] for args, _ in self.calls), 1)
+        self.assertEqual(sum(args[:2] == ['gc', 'sling'] for args, _ in self.calls), 1)
+        self.assertTrue(consumer.read(self.path())['routed'])
+        self.assertEqual(self.result()['status'], 'queued')
+
 
 if __name__ == '__main__': unittest.main()
