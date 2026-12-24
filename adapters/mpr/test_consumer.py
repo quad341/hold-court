@@ -420,5 +420,36 @@ class ConsumerTests(unittest.TestCase):
         self.assertNotIn('archived', consumer.read(self.path()))
         self.assertEqual(self.result()['status'], 'queued')
 
+    def test_a_child_answer_archives_the_ruling_and_keeps_its_finished_result(self):
+        # bd answers with a child only when the exact id is gone, so this is the not-found case.
+        bead_id = self.finish_then_delete()
+        before = self.result()
+        self.deleted = None
+        self.leave_only_a_child(bead_id)
+        self.gone_worker()
+        job = consumer.read(self.path())
+        self.assertIn('archived', job)
+        self.assertNotIn('last_error', job)
+        self.assertEqual(self.result(), before)
+        self.assert_nothing_of_the_child()
+
+    def test_an_answer_about_a_bead_that_is_no_child_is_neither_synced_nor_archived(self):
+        # Only a child says the ruling bead is gone. An answer about any other bead, or one with no id, is
+        # retried: never synced, and never archived, because archiving is for good.
+        bead_id = self.finish_then_delete()
+        before = consumer.read(self.path())
+        self.deleted = None
+        self.leave_only_a_child(bead_id)
+        for other in [bead_id.replace('town-', 'else-', 1), bead_id + '0', None]:
+            with self.subTest(answered=other):
+                self.child['id'] = other
+                self.gone_worker()
+                job = consumer.read(self.path())
+                self.assert_nothing_of_the_child()
+                self.assertNotIn('archived', job)
+                self.assertEqual(job['thread'], before['thread'])
+                self.assertIn(f'answered with another bead: {other}', job['last_error'])
+                self.assertEqual(self.result()['status'], 'failed')
+
 
 if __name__ == '__main__': unittest.main()
