@@ -171,7 +171,7 @@ SUMMARIES = {'queued': 'Waiting for agent acknowledgement', 'in_progress': 'Agen
 
 def bead_missing(error, bead_id):
     """True only when bd answered that THIS bead does not exist: its stderr line `Issue <id> not found`.
-    Nothing else counts. bd 1.4.0 prints the same --json error object ("no issues found matching the provided
+    Of a failed `show`, nothing else counts. bd 1.4.0 prints the same --json error object ("no issues found matching the provided
     IDs") for a lookup that FAILED (stderr `Error fetching <id>: ...`) as for a miss, so the JSON proves nothing
     (hc-akyov finding 1: a failed lookup archived an open ruling for good). Every not-found path of bd 1.4.0's
     show prints the stderr line (show.go:144,155, show_proxied_server.go:214)."""
@@ -267,8 +267,8 @@ def sync_job(config, path, run=command):
         raise
     found = bead.get('id')
     if found != bead_id:
-        # Only a child of this id proves the bead is gone (see show_bead). Archiving is for good, so any other
-        # answer fails the pass and is retried.
+        # Archiving is for good: only the answer bd is known to give for a deleted bead, a child of it (see
+        # show_bead), counts as gone. Any other fails the pass and is retried.
         if str(found).startswith(bead_id + '.'):
             archive_job(config, path, job, bead_id)
             return
