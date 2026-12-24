@@ -32,22 +32,54 @@ class ConsumerTests(unittest.TestCase):
         self.comments = []
         self.child = None
         self.child_comments = []
+        self.ambiguous = None       # what bd lists when the exact id is gone and two or more beads match it
+        self.after_read = None      # called once, right after bd has answered the next show or comments
+        self.comments_error = None
 
     def fake_run(self, config, args, body=None):
         self.calls.append((args, body))
         if args[0] == 'gh': return {'state':'OPEN','headRefOid':self.head}
-        # bd 1.4.0 `show <id>` and `comments <id>` prefer the exact id. For a deleted bead that still has a
-        # hierarchical child they exit 0 and answer with the CHILD (reproduced on a throwaway store).
-        orphaned = self.child is not None and not self.exists
-        if args[:2] == ['bd','show']:
-            if orphaned: return [self.child]
-            if not self.exists: raise subprocess.CalledProcessError(1,args)
-            return [dict(self.bead, id=args[2])]
+        if args[:2] in (['bd','show'], ['bd','comments']): return self.fake_read(args)
         if args[:2] == ['bd','create']:
             self.exists = True
             return {'id':'created'}
-        if args[:2] == ['bd','comments']: return self.child_comments if orphaned else self.comments
         return {}
+
+    def fake_read(self, args):
+        # bd 1.4.0 `show <id>` and `comments <id>` prefer the exact id. For a deleted bead that still has a
+        # hierarchical child they exit 0 and answer with the CHILD (reproduced on a throwaway store). With two
+        # or more descendants left they exit 1, "ambiguous issue ID" (hc-nqbgt, reproduced the same way).
+        bead_id = args[2]
+        orphaned = self.child is not None and not self.exists
+        if self.ambiguous and not self.exists: raise self.ambiguous_error(args, bead_id)
+        # bd stamps every comment with the id of the bead it hangs on
+        comments = self.child_comments if orphaned else [dict(c, issue_id=bead_id) for c in self.comments]
+        if args[1] == 'comments':
+            if self.comments_error: raise self.comments_error
+            answer = comments
+        else:
+            if orphaned: shown = dict(self.child)
+            elif not self.exists: raise subprocess.CalledProcessError(1,args)
+            else: shown = dict(self.bead, id=bead_id)
+            # `show --include-comments` carries the comments in the same answer; without it, only their count
+            if '--include-comments' in args: shown['comments'] = comments
+            elif comments: shown.update(comment_count=len(comments), comments_omitted=True)
+            answer = [shown]
+        if self.after_read:
+            then, self.after_read = self.after_read, None
+            then()
+        return answer
+
+    def ambiguous_error(self, args, bead_id):
+        # As the real bd prints it: `show` says it on stderr, with the same --json object as a miss;
+        # `comments` says it in the --json object and leaves stderr empty.
+        said = (f'ambiguous issue ID: "{bead_id}" matches {len(self.ambiguous)} issues: '
+                f'[{" ".join(self.ambiguous)}]\nUse more characters to disambiguate')
+        if args[1] == 'show':
+            output, stderr = self.not_found(bead_id).output, f'Error fetching {bead_id}: {said}\n'
+        else:
+            output, stderr = json.dumps({'error': f'resolving {bead_id}: {said}', 'schema_version': 1}), ''
+        return subprocess.CalledProcessError(1, args, output=output, stderr=stderr)
 
     def path(self):
         return Path(self.config['spool']) / (self.request['id']+'.json')
@@ -469,6 +501,113 @@ class ConsumerTests(unittest.TestCase):
         self.assertEqual(sum(args[:2] == ['gc', 'sling'] for args, _ in self.calls), 1)
         self.assertTrue(consumer.read(self.path())['routed'])
         self.assertEqual(self.result()['status'], 'queued')
+
+    # hc-nqbgt: a deleted ruling that left two or more descendants.
+    def leave_several(self, bead_id, *suffixes):
+        self.exists = False
+        self.child = None
+        self.ambiguous = [bead_id + suffix for suffix in suffixes]
+
+    def test_finished_ruling_deleted_leaving_two_children_is_never_overwritten(self):
+        bead_id = self.finish_then_delete()
+        before, job = self.result(), consumer.read(self.path())
+        self.deleted = None  # bd does not say 'not found' here: it says the id is ambiguous
+        self.leave_several(bead_id, '.1', '.2')
+        for attempt in (1, 2, 3):
+            self.gone_worker()
+            self.assertEqual(self.result(), before, f'pass {attempt} overwrote the finished result')
+        self.assertEqual(consumer.read(self.path())['thread'], job['thread'])
+
+    def test_open_ruling_deleted_leaving_descendants_is_archived_and_needs_a_decision(self):
+        consumer.enqueue(self.config, self.request)
+        consumer.sync_job(self.config, self.path(), self.fake_run)
+        bead_id = consumer.read(self.path())['bead_id']
+        self.leave_several(bead_id, '.1', '.1.1')  # a child and a grandchild: bd lists both
+        self.gone_worker()
+        self.gone_worker()
+        job = consumer.read(self.path())
+        self.assertIn('archived', job, 'the worker is still polling a bead that is gone')
+        self.assertNotIn('last_error', job)
+        self.assertEqual(self.result()['status'], 'needs_decision')
+        self.assertIn(bead_id, self.result()['summary'])
+
+    def test_ambiguity_naming_more_than_the_rulings_descendants_archives_nothing(self):
+        # Archiving is for good, and only the ruling's own descendants say it is gone (as for a `show` answer):
+        # a list that names the ruling itself, or any other bead, does not.
+        bead_id = self.finish_then_delete()
+        before = consumer.read(self.path())
+        self.deleted = None
+        for suffixes in (('', '.1'), ('0', '1'), ('.1', '0')):
+            with self.subTest(listed=suffixes):
+                self.leave_several(bead_id, *suffixes)
+                self.gone_worker()
+                job = consumer.read(self.path())
+                self.assertNotIn('archived', job)
+                self.assertEqual(job['thread'], before['thread'])
+
+    def test_ambiguous_id_does_not_stand_in_for_a_ruling_that_was_never_routed(self):
+        consumer.enqueue(self.config, self.request)
+        bead_id = 'town-hc-' + self.request['id'][:24]
+        self.leave_several(bead_id, '.1', '.2')
+        self.gone_worker()
+        self.gone_worker()
+        made = [n for n, (args, _) in enumerate(self.calls)
+                if args[:2] == ['bd', 'create'] and args[args.index('--id') + 1] == bead_id]
+        slung = [n for n, (args, _) in enumerate(self.calls) if args[:2] == ['gc', 'sling']]
+        self.assertEqual((len(made), len(slung)), (1, 1), 'the ruling bead must be created, then slung')
+        self.assertLess(made[0], slung[0])
+        self.assertNotIn('archived', consumer.read(self.path()))
+        self.assertEqual(self.result()['status'], 'queued')
+
+    # A pass reads bd more than once: the ruling can be deleted after the first answer, and a later read then
+    # gets whatever is left under the same id.
+    def test_childs_comments_are_not_synced_when_a_finished_ruling_is_deleted_mid_pass(self):
+        bead_id = self.finish_then_delete()
+        before = self.result()
+        self.deleted = None
+        self.after_read = lambda: self.leave_only_a_child(bead_id)
+        for _ in range(3):
+            self.gone_worker()
+            self.assert_nothing_of_the_child()
+        self.assertIsNone(self.after_read, 'the ruling was never deleted mid-pass')
+        self.assertEqual(self.result(), before)
+
+    def test_childs_comments_are_not_synced_when_an_open_ruling_is_deleted_mid_pass(self):
+        consumer.enqueue(self.config, self.request)
+        consumer.sync_job(self.config, self.path(), self.fake_run)
+        bead_id = consumer.read(self.path())['bead_id']
+        self.after_read = lambda: self.leave_only_a_child(bead_id)
+        for _ in range(3):
+            self.gone_worker()
+            self.assert_nothing_of_the_child()
+        self.assertIsNone(self.after_read, 'the ruling was never deleted mid-pass')
+        self.assertIn('archived', consumer.read(self.path()))
+        self.assertEqual(self.result()['status'], 'needs_decision')
+
+    def test_finished_ruling_deleted_mid_pass_leaving_two_children_keeps_its_result(self):
+        bead_id = self.finish_then_delete()
+        before = self.result()
+        self.deleted = None
+        self.after_read = lambda: self.leave_several(bead_id, '.1', '.2')
+        for _ in range(3):
+            self.gone_worker()
+        self.assertIsNone(self.after_read, 'the ruling was never deleted mid-pass')
+        self.assertEqual(self.result(), before)
+
+    def test_failed_comments_read_of_a_live_ruling_is_retried_not_archived(self):
+        consumer.enqueue(self.config, self.request)
+        consumer.sync_job(self.config, self.path(), self.fake_run)
+        bead_id = consumer.read(self.path())['bead_id']
+        # a `comments` failure says why in the --json object only; stderr is empty
+        self.comments_error = subprocess.CalledProcessError(
+            1, ['bd', 'comments', bead_id, '--json'], stderr='',
+            output=json.dumps({'error': 'getting comments: dolt server unreachable', 'schema_version': 1}))
+        self.gone_worker()
+        self.assertNotIn('archived', consumer.read(self.path()))
+        self.comments_error = None
+        self.bead.update(status='in_progress', assignee='mayor')
+        self.gone_worker()
+        self.assertEqual(self.result()['status'], 'in_progress')
 
 
 if __name__ == '__main__': unittest.main()
