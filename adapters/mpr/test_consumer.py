@@ -30,17 +30,23 @@ class ConsumerTests(unittest.TestCase):
         self.head = self.request['head_sha']
         self.bead = dict(status='open', updated_at='2026-09-05T12:01:00Z', metadata={})
         self.comments = []
+        self.child = None
+        self.child_comments = []
 
     def fake_run(self, config, args, body=None):
         self.calls.append((args, body))
         if args[0] == 'gh': return {'state':'OPEN','headRefOid':self.head}
+        # bd 1.4.0 `show <id>` and `comments <id>` prefer the exact id. For a deleted bead that still has a
+        # hierarchical child they exit 0 and answer with the CHILD (reproduced on a throwaway store).
+        orphaned = self.child is not None and not self.exists
         if args[:2] == ['bd','show']:
+            if orphaned: return [self.child]
             if not self.exists: raise subprocess.CalledProcessError(1,args)
-            return [self.bead]
+            return [dict(self.bead, id=args[2])]
         if args[:2] == ['bd','create']:
             self.exists = True
             return {'id':'created'}
-        if args[:2] == ['bd','comments']: return self.comments
+        if args[:2] == ['bd','comments']: return self.child_comments if orphaned else self.comments
         return {}
 
     def path(self):
@@ -164,11 +170,11 @@ class ConsumerTests(unittest.TestCase):
             output='{\n  "error": "no issues found matching the provided IDs",\n  "schema_version": 1\n}\n',
             stderr=f"Issue {bead_id} not found\nHint: this ID may have never existed, or may reference a deleted/purged record\n")
 
-    def finish_then_delete(self, outcome='executed'):
+    def finish_then_delete(self, outcome='executed', close_reason='merged as asked'):
         consumer.enqueue(self.config, self.request)
         consumer.sync_job(self.config, self.path(), self.fake_run)
         self.comments = [{'id': 1, 'text': 'Done: merged', 'author': 'mayor', 'created_at': '2026-09-05T12:02:00Z'}]
-        self.bead.update(status='closed', close_reason='merged as asked', closed_at='2026-09-05T12:03:00Z',
+        self.bead.update(status='closed', close_reason=close_reason, closed_at='2026-09-05T12:03:00Z',
                          metadata={'holdcourt.outcome': outcome})
         consumer.sync_job(self.config, self.path(), self.fake_run)
         self.assertEqual(self.result()['status'], outcome)
@@ -317,6 +323,102 @@ class ConsumerTests(unittest.TestCase):
         consumer.sync_job(self.config, self.path(), self.fake_run)
         self.assertEqual(sum(args[:2] == ['bd', 'create'] for args, _ in self.calls), 1)
         self.assertNotIn('archived', consumer.read(self.path()))
+
+    # hc-hzv8j item 1: a job synced before last_status existed says how its ruling ended only through the
+    # close entry in its thread.
+    def forget_last_status(self):
+        job = consumer.read(self.path())
+        del job['last_status']
+        consumer.atomic(self.path(), job)
+
+    def test_legacy_job_with_a_close_entry_keeps_its_result(self):
+        self.finish_then_delete()
+        self.forget_last_status()
+        before = self.result()
+        self.gone_worker()
+        self.assertIn('archived', consumer.read(self.path()))
+        self.assertEqual(self.result(), before)
+
+    def test_legacy_job_whose_result_was_lost_to_a_failed_pass_needs_a_decision(self):
+        bead_id = self.finish_then_delete()
+        self.forget_last_status()
+        self.deleted = subprocess.CalledProcessError(1, ['bd', 'show', bead_id, '--json'], output='',
+                                                     stderr='Error: dolt server unreachable: connection refused')
+        self.gone_worker()
+        self.assertEqual(self.result()['status'], 'failed')
+        self.deleted = self.not_found(bead_id)
+        self.gone_worker()
+        job = consumer.read(self.path())
+        self.assertEqual(self.result()['status'], 'needs_decision')
+        self.assertIn(bead_id, self.result()['summary'])
+        self.assertIn('archived', job)
+        self.assertNotIn('last_error', job)
+
+    def test_legacy_job_closed_without_a_reason_needs_a_decision(self):
+        # No close_reason means no close entry, so nothing in the job says the ruling ended: do not claim it did.
+        bead_id = self.finish_then_delete(close_reason=None)
+        self.forget_last_status()
+        self.gone_worker()
+        self.assertIn('archived', consumer.read(self.path()))
+        self.assertEqual(self.result()['status'], 'needs_decision')
+        self.assertIn(bead_id, self.result()['summary'])
+
+    # hc-hzv8j item 2: a show answer with another id is not this ruling.
+    def leave_only_a_child(self, bead_id):
+        self.exists = False
+        self.child = dict(id=bead_id + '.1', status='closed', assignee='polecat', updated_at='2026-09-05T13:00:00Z',
+                          closed_at='2026-09-05T13:00:00Z', close_reason='CHILD-CLOSE', notes='CHILD-NOTES',
+                          metadata={'holdcourt.outcome': 'executed'})
+        self.child_comments = [{'id': 9, 'issue_id': bead_id + '.1', 'text': 'CHILD-COMMENT', 'author': 'polecat',
+                                'created_at': '2026-09-05T13:00:00Z'}]
+
+    def assert_nothing_of_the_child(self):
+        rulings = Path(self.config['rulings'])
+        for path in [self.path(), rulings / 'test-hold.result.json', rulings / 'test-hold.thread.json']:
+            text = path.read_text()
+            for word in ['CHILD-COMMENT', 'CHILD-NOTES', 'CHILD-CLOSE']:
+                self.assertNotIn(word, text, f'{path.name} carries the child bead\'s {word}')
+
+    def test_child_of_a_deleted_open_ruling_is_not_synced_as_the_ruling(self):
+        consumer.enqueue(self.config, self.request)
+        consumer.sync_job(self.config, self.path(), self.fake_run)
+        before = consumer.read(self.path())
+        self.leave_only_a_child(before['bead_id'])
+        self.gone_worker()
+        self.gone_worker()
+        job = consumer.read(self.path())
+        self.assert_nothing_of_the_child()
+        self.assertNotEqual(self.result()['status'], 'executed')
+        self.assertEqual(job['last_status'], before['last_status'])
+        self.assertEqual(job['last_synced'], before['last_synced'])
+
+    def test_child_of_a_deleted_finished_ruling_is_not_synced_over_its_outcome(self):
+        bead_id = self.finish_then_delete(outcome='needs_clarification')
+        before = consumer.read(self.path())
+        self.deleted = None  # bd does not say 'not found' here: it answers with the child
+        self.leave_only_a_child(bead_id)
+        self.gone_worker()
+        self.gone_worker()
+        job = consumer.read(self.path())
+        self.assert_nothing_of_the_child()
+        self.assertNotEqual(self.result()['status'], 'executed')
+        self.assertEqual(job['last_status'], 'needs_clarification')
+        self.assertEqual(job['thread'], before['thread'])
+
+    def test_child_does_not_stand_in_for_a_ruling_that_was_never_routed(self):
+        consumer.enqueue(self.config, self.request)
+        bead_id = 'town-hc-' + self.request['id'][:24]
+        self.leave_only_a_child(bead_id)
+        self.gone_worker()
+        self.gone_worker()
+        self.assert_nothing_of_the_child()
+        made = [n for n, (args, _) in enumerate(self.calls)
+                if args[:2] == ['bd', 'create'] and args[args.index('--id') + 1] == bead_id]
+        slung = [n for n, (args, _) in enumerate(self.calls) if args[:2] == ['gc', 'sling']]
+        self.assertEqual((len(made), len(slung)), (1, 1), 'the ruling bead must be created, then slung')
+        self.assertLess(made[0], slung[0])
+        self.assertNotIn('archived', consumer.read(self.path()))
+        self.assertEqual(self.result()['status'], 'queued')
 
 
 if __name__ == '__main__': unittest.main()
