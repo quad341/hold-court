@@ -6,8 +6,10 @@ It never scans legacy ruling files for work and never executes GitHub mutations.
 
 A ruling bead the city store no longer has is ARCHIVED, not failed (gm-19t2t): the city deletes
 closed beads older than 30 days, so a finished ruling's bead goes away while its spool job stays.
-Only bd's own not-found answer for that exact id counts as gone; any other failure of `bd show`
-(an outage, a timeout) stays a failed handoff that the worker retries.
+bd says a bead is gone in one of two ways: its own not-found line for that exact id or, when a child
+`<id>.N` outlived the bead, a successful `show` answer about that child (hc-hzv8j). Nothing else
+counts: any other failure of `bd show` (an outage, a timeout), or an answer about any other bead,
+stays a failed handoff that the worker retries. Only an answer about the ruling's own id is synced.
 """
 import argparse
 import hashlib
@@ -153,8 +155,9 @@ Return your substantive reply/result in bead comments or notes. Do not send mail
 
 
 # Read by gc-management's packs/hq-retention (gm-19t2t): the city stops keeping old ruling beads for this worker
-# only when the installed consumer says ARCHIVE_PROTOCOL >= 2, that is, a job is archived on bd's stderr line
-# "Issue <id> not found" and on nothing else (hc-akyov). Raise it only for a change the city may rely on.
+# only when the installed consumer says ARCHIVE_PROTOCOL >= 2, that is, a job is archived only when bd has shown
+# that its bead is gone: the stderr line "Issue <id> not found" (hc-akyov), or a `show` answered with a child
+# `<id>.N` of it (hc-hzv8j). Never on a failed lookup. Raise it only for a change the city may rely on.
 ARCHIVE_PROTOCOL = 2
 
 TERMINAL_STATUSES = {'reply_ready', 'executed', 'needs_clarification', 'needs_decision', 'failed'}
@@ -168,7 +171,7 @@ SUMMARIES = {'queued': 'Waiting for agent acknowledgement', 'in_progress': 'Agen
 
 def bead_missing(error, bead_id):
     """True only when bd answered that THIS bead does not exist: its stderr line `Issue <id> not found`.
-    Nothing else counts. bd 1.4.0 prints the same --json error object ("no issues found matching the provided
+    Of a failed `show`, nothing else counts. bd 1.4.0 prints the same --json error object ("no issues found matching the provided
     IDs") for a lookup that FAILED (stderr `Error fetching <id>: ...`) as for a miss, so the JSON proves nothing
     (hc-akyov finding 1: a failed lookup archived an open ruling for good). Every not-found path of bd 1.4.0's
     show prints the stderr line (show.go:144,155, show_proxied_server.go:214)."""
@@ -176,6 +179,15 @@ def bead_missing(error, bead_id):
         return False
     stderr = error.stderr or ''
     return any(line.strip() == f"Issue {bead_id} not found" for line in stderr.splitlines())
+
+
+def show_bead(config, bead_id, run):
+    """What `bd show` answered for bead_id. Check its 'id' before believing it (hc-hzv8j): bd 1.4.0 prefers the
+    exact id, but for a deleted bead that still has a child it exits 0 and answers with the child."""
+    shown = run(config, [config['bd'], 'show', bead_id, '--json'])
+    if isinstance(shown, list):
+        shown = shown[0] if shown else None
+    return shown or {}
 
 
 def archive_job(config, path, job, bead_id):
@@ -232,8 +244,10 @@ def sync_job(config, path, run=command):
             publish(config, request, 'needs_decision', job['terminal_error'])
             return
         try:
-            bead = run(config, [bd, 'show', bead_id, '--json'])
+            found = show_bead(config, bead_id, run).get('id')
         except subprocess.CalledProcessError:
+            found = None
+        if found != bead_id:
             # The deterministic ID also protects a retry after an ambiguous
             # create timeout. If another invocation created it, the next poll
             # observes that bead instead of making a second task.
@@ -245,14 +259,20 @@ def sync_job(config, path, run=command):
         job['bead_id'] = bead_id
         atomic(path, job)
     try:
-        bead = run(config, [bd, 'show', bead_id, '--json'])
+        bead = show_bead(config, bead_id, run)
     except subprocess.CalledProcessError as error:
         if bead_missing(error, bead_id):
             archive_job(config, path, job, bead_id)
             return
         raise
-    if isinstance(bead, list):
-        bead = bead[0]
+    found = bead.get('id')
+    if found != bead_id:
+        # Archiving is for good: only the answer bd is known to give for a deleted bead, a child of it (see
+        # show_bead), counts as gone. Any other fails the pass and is retried.
+        if str(found).startswith(bead_id + '.'):
+            archive_job(config, path, job, bead_id)
+            return
+        raise ValueError(f"bd show {bead_id} answered with another bead: {found}")
     comments = run(config, [bd, 'comments', bead_id, '--json']) or []
     thread = []
     for comment in comments:
