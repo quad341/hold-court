@@ -6,10 +6,12 @@ It never scans legacy ruling files for work and never executes GitHub mutations.
 
 A ruling bead the city store no longer has is ARCHIVED, not failed (gm-19t2t): the city deletes
 closed beads older than 30 days, so a finished ruling's bead goes away while its spool job stays.
-bd says a bead is gone in one of two ways: its own not-found line for that exact id or, when a child
-`<id>.N` outlived the bead, a successful `show` answer about that child (hc-hzv8j). Nothing else
-counts: any other failure of `bd show` (an outage, a timeout), or an answer about any other bead,
-stays a failed handoff that the worker retries. Only an answer about the ruling's own id is synced.
+bd says a bead is gone in one of three ways: its own not-found line for that exact id; when a child
+`<id>.N` outlived the bead, a successful `show` answer about that child (hc-hzv8j); when two or more
+did, its "ambiguous issue ID" line for that id listing only them (hc-nqbgt). Nothing else counts: any
+other failure of `bd show` (an outage, a timeout), or an answer about any other bead, stays a failed
+handoff that the worker retries. Only an answer about the ruling's own id is synced, with the comments
+that came in that same answer.
 """
 import argparse
 import hashlib
@@ -156,8 +158,9 @@ Return your substantive reply/result in bead comments or notes. Do not send mail
 
 # Read by gc-management's packs/hq-retention (gm-19t2t): the city stops keeping old ruling beads for this worker
 # only when the installed consumer says ARCHIVE_PROTOCOL >= 2, that is, a job is archived only when bd has shown
-# that its bead is gone: the stderr line "Issue <id> not found" (hc-akyov), or a `show` answered with a child
-# `<id>.N` of it (hc-hzv8j). Never on a failed lookup. Raise it only for a change the city may rely on.
+# that its bead is gone: the stderr line "Issue <id> not found" (hc-akyov), a `show` answered with a child
+# `<id>.N` of it (hc-hzv8j), or the "ambiguous issue ID" line listing only such children (hc-nqbgt). Never on any
+# other failed lookup. Raise it only for a change the city may rely on.
 ARCHIVE_PROTOCOL = 2
 
 TERMINAL_STATUSES = {'reply_ready', 'executed', 'needs_clarification', 'needs_decision', 'failed'}
@@ -170,21 +173,33 @@ SUMMARIES = {'queued': 'Waiting for agent acknowledgement', 'in_progress': 'Agen
 
 
 def bead_missing(error, bead_id):
-    """True only when bd answered that THIS bead does not exist: its stderr line `Issue <id> not found`.
-    Of a failed `show`, nothing else counts. bd 1.4.0 prints the same --json error object ("no issues found matching the provided
-    IDs") for a lookup that FAILED (stderr `Error fetching <id>: ...`) as for a miss, so the JSON proves nothing
-    (hc-akyov finding 1: a failed lookup archived an open ruling for good). Every not-found path of bd 1.4.0's
-    show prints the stderr line (show.go:144,155, show_proxied_server.go:214)."""
+    """True only when bd's stderr says THIS bead does not exist, in one of two lines: `Issue <id> not found`, or,
+    when two or more descendants outlived it, `Error fetching <id>: ambiguous issue ID: "<id>" matches N issues:
+    [...]` listing only `<id>.N` ids (hc-nqbgt). Such a list proves it: bd 1.4.0 returns a bead that exists before
+    it can report ambiguity (internal/utils/id_parser.go). Of a failed `show`, nothing else counts. bd 1.4.0 prints
+    the same --json error object ("no issues found matching the provided IDs") for a lookup that FAILED (stderr
+    `Error fetching <id>: ...`) as for a miss, so the JSON proves nothing (hc-akyov finding 1: a failed lookup
+    archived an open ruling for good). Every not-found path of bd 1.4.0's show prints the stderr line
+    (show.go:144,155, show_proxied_server.go:214)."""
     if not isinstance(error, subprocess.CalledProcessError):
         return False
-    stderr = error.stderr or ''
-    return any(line.strip() == f"Issue {bead_id} not found" for line in stderr.splitlines())
+    ambiguous = (re.escape(f'Error fetching {bead_id}: ambiguous issue ID: "{bead_id}" matches ')
+                 + r'\d+ issues: \[(\S.*)\]')
+    for line in (error.stderr or '').splitlines():
+        if line.strip() == f"Issue {bead_id} not found":
+            return True
+        listed = re.fullmatch(ambiguous, line.strip())
+        if listed and all(other.startswith(bead_id + '.') for other in listed[1].split()):
+            return True
+    return False
 
 
 def show_bead(config, bead_id, run):
-    """What `bd show` answered for bead_id. Check its 'id' before believing it (hc-hzv8j): bd 1.4.0 prefers the
-    exact id, but for a deleted bead that still has a child it exits 0 and answers with the child."""
-    shown = run(config, [config['bd'], 'show', bead_id, '--json'])
+    """What `bd show` answered for bead_id, comments included: one answer about one bead, so no later read can
+    bring back another's (hc-nqbgt: `bd comments` of a deleted bead answers with its child's). Check its 'id'
+    before believing it (hc-hzv8j): bd 1.4.0 prefers the exact id, but for a deleted bead that still has a child
+    it exits 0 and answers with the child."""
+    shown = run(config, [config['bd'], 'show', bead_id, '--include-comments', '--json'])
     if isinstance(shown, list):
         shown = shown[0] if shown else None
     return shown or {}
@@ -273,9 +288,8 @@ def sync_job(config, path, run=command):
             archive_job(config, path, job, bead_id)
             return
         raise ValueError(f"bd show {bead_id} answered with another bead: {found}")
-    comments = run(config, [bd, 'comments', bead_id, '--json']) or []
     thread = []
-    for comment in comments:
+    for comment in bead.get('comments') or []:
         thread.append({'id': f"{bead_id}-comment-{comment['id']}", 'author': comment.get('author', config['target']),
                        'body': comment.get('text', comment.get('body', '')), 'at': comment.get('created_at', '')})
     notes = bead.get('notes', '')
